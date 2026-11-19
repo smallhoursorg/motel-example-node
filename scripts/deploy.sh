@@ -40,8 +40,9 @@
 # version keeps serving) — with the status code the request would
 # have had in `http_status`. Every line is printed as it arrives, and
 # a failure exits non-zero. A 401 — the box would not accept the
-# token — is sent once more 3s later (send), and a 401 that stands
-# is followed by what the box must
+# token — is sent once more 3s later (send), and so is the box's 503
+# while it is starting, after the seconds its Retry-After names; a 401
+# that stands is followed by what the box must
 # trust for this run, since
 # the box's own answer deliberately does not say (the reason is in its
 # journal, for its operator).
@@ -160,7 +161,7 @@ if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
 	printf '::add-mask::%s\n' "$token"
 	minted=1
 else
-	token=${MOTEL_TOKEN:?set MOTEL_TOKEN (mint one with: motel deploy-token) or run in GitHub Actions with id-token: write}
+	token=${MOTEL_TOKEN:?set MOTEL_TOKEN (mint one with: moteld deploy-token) or run in GitHub Actions with id-token: write}
 	minted=
 fi
 
@@ -228,18 +229,41 @@ boxrefused() {
 	case $(field "$(tail -n 1 "$body")" error) in 'invalid or missing deploy token'*) return 0 ;; esac
 	return 1
 }
+# boxstarting prints the seconds to wait when the answer is the box's
+# own 503 while it is starting, by its sentence and its Retry-After in
+# seconds (held to 1 to 10), and fails for any other answer: a 503
+# from something in front of the box, or one that names no wait, is
+# not this.
+boxstarting() {
+	[ "$(httpstatus)" = 503 ] || return 1
+	case $(field "$(tail -n 1 "$body")" error) in 'motel is starting'*) ;; *) return 1 ;; esac
+	secs=$(tr 'A-Z' 'a-z' <"$hdrs" | sed -n 's/^retry-after: *\([0-9][0-9]*\).*/\1/p' | tail -n 1)
+	[ -n "$secs" ] || return 1
+	case $secs in ?|??) ;; *) secs=10 ;; esac
+	[ "$secs" -ge 1 ] || secs=1
+	[ "$secs" -le 10 ] || secs=10
+	echo "$secs"
+}
 # send is stream, sent once more 3s after the box refuses the token.
 # The first token under an issuer's new signing key is refused while
 # the box fetches that key, without waiting on the fetch (a wait would
 # tell anyone with a token which apps exist), and the retry finds it.
 # That holds for a MOTEL_TOKEN too when it is an issuer's (a GitLab
 # id_token, say). The box refuses before it does anything else, so
-# sending the request again repeats nothing.
+# sending the request again repeats nothing. A box that has just
+# started answers a token it accepts 503 when it has not loaded the app
+# within 5s; nothing ran on the box for that answer either, so the
+# request is sent once more after the Retry-After it names. Either way
+# the second answer is the run's.
 send() { # <curl args...>
 	stream "$@"
 	if boxrefused; then
 		printf '\nthe box refused the token; sending it once more in 3s (a box refuses the first token under a new signing key while it fetches the key)\n'
 		sleep 3
+		stream "$@"
+	elif secs=$(boxstarting); then
+		printf '\nthe box is starting; sending the request once more in %ss, as it asks\n' "$secs"
+		sleep "$secs"
 		stream "$@"
 	fi
 }
@@ -268,13 +292,13 @@ refused() {
 		printf '  %-18s%s\n' 'audience' "${MOTEL_AUDIENCE:-motel}" 'claim repository' "${GITHUB_REPOSITORY:-?}" 'claim ref' "${GITHUB_REF:-?}"
 	else
 		echo "  the key this token was minted with (deploy_trust local { public_key ... })"
-		echo "  the audience, subject or claim it pins, against what motel deploy-token was given"
+		echo "  the audience, subject or claim it pins, against what moteld deploy-token was given"
 	fi
 	echo "Or the URL's app name is not one the box knows: an unknown app answers the same 401."
 	echo "Or the box could not consult the token's issuer (an outage there), or had fetched its keys in the"
 	echo "minute before the issuer changed them: its journal says which, and when a re-run goes through."
 	echo "Check the app's deploy_trust block in the box's Caddyfile. The box's journal"
-	echo "(journalctl -u motel, 'webhook auth failed') names the app asked for and the"
+	echo "(journalctl -u moteld, 'webhook auth failed') names the app asked for and the"
 	echo "check that refused it, unless the box's budget for logging failed authentications is spent."
 }
 finish() { # <what>: dresses the outcome, exits on failure
