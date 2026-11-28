@@ -21,7 +21,9 @@
 #                         by --rollback: that names its version itself
 #   MOTEL_TOKEN        a deploy token. Not needed in GitHub Actions: with
 #                         `permissions: id-token: write` one is minted per run.
-#   MOTEL_AUDIENCE     the audience the box's deploy_trust expects (default: motel)
+#   MOTEL_AUDIENCE     the audience the box's deploy_trust expects (default:
+#                         MOTEL_URL's host, the box's deploy host, lowercase,
+#                         without a port or a trailing dot: deploy.example.com)
 #   ARTIFACT_AUTH_HEADER  sent by the box as Authorization when it fetches the
 #                         URL: "token <github token>" reads a release asset by
 #                         its API URL, private repo or not (the workflow sends
@@ -153,9 +155,19 @@ fi
 if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
 	# GitHub Actions OIDC. The token stays in this process: handing it
 	# to another step as an output would print it in the job log, and it
-	# can deploy until it expires.
+	# can deploy until it expires. Its audience names the box: MOTEL_URL's
+	# host, lowercase, without a port or a trailing dot, as a person's
+	# token names it (its aud), so a token sent to one box is refused by
+	# another that trusts the same repository. -G appends it to the
+	# URL's own query, encoded.
+	host=${url#*://}
+	host=${host%%[/?#]*}
+	host=${host##*@}
+	case ${host##*:} in *[!0-9]*) ;; *) host=${host%:*} ;; esac
+	host=${host%.}
+	audience=${MOTEL_AUDIENCE:-$(printf '%s' "$host" | tr 'A-Z' 'a-z')}
 	token=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-		"$ACTIONS_ID_TOKEN_REQUEST_URL&audience=${MOTEL_AUDIENCE:-motel}" |
+		-G --data-urlencode "audience=$audience" "$ACTIONS_ID_TOKEN_REQUEST_URL" |
 		sed -n 's/.*"value" *: *"\([^"]*\)".*/\1/p')
 	[ -n "$token" ] || { echo "deploy.sh: could not mint an OIDC token" >&2; exit 1; }
 	printf '::add-mask::%s\n' "$token"
@@ -166,19 +178,45 @@ else
 fi
 
 # The Actions dressing. `field` reads one string field out of the
-# response (no jq here: this also runs from laptops): the last
-# occurrence, which for "phase" is the failing phase inside last_deploy
-# and for "error" its cause, with JSON's \" and \\ unescaped so a quote
-# in the cause does not cut it short. `prop` and `msg` escape what a
-# workflow command's property and message may not contain. The
+# response (no jq here: this also runs from laptops): its last
+# occurrence, with the escapes `unjson` names undone so a quote in the
+# cause does not cut it short; `lead` reads it only as the body's first
+# key. `unjson` undoes \" and \\, the \u003c, \u003e and \u0026 Go's
+# JSON writes for <, > and &, and makes \n, \r and \t a space; an
+# escaped backslash stands aside (as a newline, which sed's line holds
+# no other of) while the rest are undone, so a JSON \\u003c reads \u003c.
+# `failed` reads a failure body with them. `prop` and `msg` escape what a
+# workflow command's property and message may not contain, and `md`
+# what the job summary, Markdown that GitHub renders with its HTML,
+# would take as markup. The
 # commands are written with printf, never echo: dash's echo turns a
 # JSON-escaped \n in a cause into a real newline and splits the line.
 actions=${GITHUB_ACTIONS:-}
+unjson() {
+	sed 's/\\\\/\
+/g; s/\\"/"/g; s/\\u003c/</g; s/\\u003e/>/g; s/\\u0026/\&/g; s/\\[nrt]/ /g; s/\n/\\/g'
+}
 field() {
-	printf '%s' "$1" | sed -n 's/.*"'"$2"'":"\(\([^\\"]*\\.\)*[^\\"]*\)".*/\1/p' | sed 's/\\\(["\\]\)/\1/g'
+	printf '%s' "$1" | sed -n 's/.*"'"$2"'":"\(\([^\\"]*\\.\)*[^\\"]*\)".*/\1/p' | unjson
+}
+lead() {
+	printf '%s' "$1" | sed -n 's/^{"'"$2"'":"\(\([^\\"]*\\.\)*[^\\"]*\)".*/\1/p' | unjson
+}
+# failed <body> <version sent>: sets why, the body's own error (the
+# box puts it first, and a filtered body's sorted keys keep it first),
+# and phase, where the deploy stopped: last_deploy's, only when that
+# is a deploy of the version sent. last_deploy's first key is its
+# version, and no "phase" after its opening is another's. A body about
+# a deploy of another version, or a failure before the first phase,
+# gives no phase (#533).
+failed() {
+	why=$(lead "$1" error)
+	phase= rest=$(printf '%s' "$1" | sed -n 's/.*"last_deploy":{//p')
+	case $rest in "\"version\":\"$2\","*) phase=$(field "$rest" phase) ;; esac
 }
 msg() { printf '%s' "$1" | sed 's/%/%25/g' | tr '\r\n' '  '; }
 prop() { msg "$1" | sed 's/:/%3A/g; s/,/%2C/g'; }
+md() { printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
 began=$(date +%s)
 # One temp directory, trapped before anything is put in it.
 tmpd=$(mktemp -d)
@@ -289,7 +327,7 @@ outcome() { # the http_status of a complete last line; else 200 for a whole sing
 refused() {
 	echo "the box refused this token. Most often its deploy_trust for this app does not accept:"
 	if [ -n "$minted" ]; then
-		printf '  %-18s%s\n' 'audience' "${MOTEL_AUDIENCE:-motel}" 'claim repository' "${GITHUB_REPOSITORY:-?}" 'claim ref' "${GITHUB_REF:-?}"
+		printf '  %-19s%s\n' 'audience' "$audience" 'claim repository' "${GITHUB_REPOSITORY:-?}" 'claim ref' "${GITHUB_REF:-?}" 'claim workflow_ref' "${GITHUB_WORKFLOW_REF:-?}"
 	else
 		echo "  the key this token was minted with (deploy_trust local { public_key ... })"
 		echo "  the audience, subject or claim it pins, against what moteld deploy-token was given"
@@ -301,7 +339,7 @@ refused() {
 	echo "(journalctl -u moteld, 'webhook auth failed') names the app asked for and the"
 	echo "check that refused it, unless the box's budget for logging failed authentications is spent."
 }
-finish() { # <what>: dresses the outcome, exits on failure
+finish() { # <what> <version sent>: dresses the outcome, exits on failure
 	what=$1
 	echo
 	[ -n "$actions" ] && printf '::endgroup::\n'
@@ -312,22 +350,21 @@ finish() { # <what>: dresses the outcome, exits on failure
 		[ -n "${GITHUB_STEP_SUMMARY:-}" ] && printf '**motel:** %s live, %s\n\n' "$what" "$took" >>"$GITHUB_STEP_SUMMARY"
 		return 0 ;;
 	esac
-	last=$(tail -n 1 "$body")
-	phase=$(field "$last" phase)
-	why=$(field "$last" error)
+	failed "$(tail -n 1 "$body")" "$2"
 	hint=
 	! boxrefused || hint=$(refused)
 	[ -z "$hint" ] || printf '%s\n' "$hint"
 	# The box's pre-flight names the runner a release for its
-	# architecture is built on (liveswap/elf.go); the workflow takes its
-	# runner from a repository variable, which the box cannot know of.
+	# architecture is built on (liveswap/elf.go); the workflow's build
+	# job takes its runner from a repository variable, which the box
+	# cannot know of.
 	if [ -n "$actions" ] && [ "$code" = 422 ]; then
 		runner=$(printf '%s' "$why" | sed -n 's/.*(runs-on: \([A-Za-z0-9._-]*\)).*/\1/p')
-		[ -z "$runner" ] || echo "The workflow's runner is the repository variable MOTEL_RUNS_ON: gh variable set MOTEL_RUNS_ON -R ${GITHUB_REPOSITORY:-<owner/repo>} --body $runner (or Settings → Secrets and variables → Actions → Variables), then deploy again."
+		[ -z "$runner" ] || echo "The build job's runner is the repository variable MOTEL_RUNS_ON: gh variable set MOTEL_RUNS_ON -R ${GITHUB_REPOSITORY:-<owner/repo>} --body $runner (or Settings → Secrets and variables → Actions → Variables), then build again: push, or Re-run all jobs (a re-run of the deploy job alone sends this build again)."
 	fi
 	[ -n "$actions" ] && printf '::error title=%s::%s\n' "$(prop "motel: $what failed")" "$(msg "${phase:+in $phase: }${why:-see the response above}${hint:+; the log says what the box must trust}")"
 	if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-		printf '**motel:** %s failed%s, %s\n\n%s\n\n' "$what" "${phase:+ in \`$phase\`}" "$took" "${why:-see the log}" >>"$GITHUB_STEP_SUMMARY"
+		printf '**motel:** %s failed%s, %s\n\n%s\n\n' "$what" "${phase:+ in \`$phase\`}" "$took" "$(md "${why:-see the log}")" >>"$GITHUB_STEP_SUMMARY"
 		# Tildes: a git ref or repository name cannot hold one, so the
 		# run's own values cannot end the fence early.
 		[ -z "$hint" ] || printf '~~~\n%s\n~~~\n\n' "$hint" >>"$GITHUB_STEP_SUMMARY"
@@ -339,7 +376,7 @@ if [ -n "$rollback" ]; then
 	what="$app rollback to $rollback"
 	printf '%srolling %s back to %s\n' "${actions:+::group::}" "$url" "$rollback"
 	send -X POST "$url?rollback=$rollback"
-	finish "$what"
+	finish "$what" "$rollback"
 	exit 0
 fi
 
@@ -359,4 +396,4 @@ else
 	send -X POST -H "Content-Type: application/json" \
 		-d "{\"url\":\"$(json "$artifact")\",\"version\":\"$(json "$version")\"$auth$sha}" "$url"
 fi
-finish "$what"
+finish "$what" "$version"
